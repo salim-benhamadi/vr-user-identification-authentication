@@ -1171,6 +1171,14 @@ class GameAuthenticator:
         os.makedirs(results_dir, exist_ok=True)
 
         false_positive_results = []
+        false_positive_details = []  # Track individual FP occurrences
+
+        # Check if test sets are available
+        if not hasattr(self, 'forklift_test_sets') or not hasattr(self, 'beat_saber_test_sets'):
+            print("ERROR: No test sets available. Please run train_multiple_models() first.")
+            return pd.DataFrame()
+
+        print("Starting false positive analysis...")
 
         # Iterate through both game types
         for game_type in ['forklift_simulator', 'beat_saber']:
@@ -1181,10 +1189,20 @@ class GameAuthenticator:
                 game_user_ids = self.beat_saber_user_ids
                 game_test_sets = self.beat_saber_test_sets
 
+            if len(game_test_sets) == 0:
+                print(f"No test sets available for {game_type}")
+                continue
+
             # Get all unique model types for this game
             game_models = self.performance_metrics[
                 self.performance_metrics['Game_Type'] == game_type
             ]['Model_Type'].unique()
+
+            if len(game_models) == 0:
+                print(f"No models found for {game_type}")
+                continue
+
+            print(f"\nAnalyzing {game_type}: {len(game_user_ids)} users, {len(game_models)} models")
 
             # For each target user
             for user_id in tqdm(game_user_ids, desc=f"Analyzing {game_type}"):
@@ -1211,6 +1229,7 @@ class GameAuthenticator:
                     try:
                         model = joblib.load(model_path)
                     except Exception as e:
+                        print(f"Error loading model for user {user_id}, model {model_name}: {e}")
                         continue
 
                     # For each impostor ID
@@ -1233,9 +1252,12 @@ class GameAuthenticator:
                         if hasattr(model, 'predict_proba'):
                             y_prob = model.predict_proba(X_impostor)[:, 1]
                             avg_confidence = np.mean(y_prob)
+                            max_confidence = np.max(y_prob)
                         else:
                             avg_confidence = None
+                            max_confidence = None
 
+                        # Record overall statistics
                         false_positive_results.append({
                             'Target_User_ID': user_id,
                             'Impostor_ID': impostor_id,
@@ -1244,22 +1266,141 @@ class GameAuthenticator:
                             'Total_Impostor_Samples': total_samples,
                             'False_Positives': false_positives,
                             'False_Positive_Rate': false_positive_rate,
-                            'Avg_Confidence': avg_confidence
+                            'Avg_Confidence': avg_confidence,
+                            'Max_Confidence': max_confidence
                         })
+
+                        # Record each false positive occurrence for repeat analysis
+                        if false_positives > 0:
+                            false_positive_details.append({
+                                'Target_User_ID': user_id,
+                                'Impostor_ID': impostor_id,
+                                'Game_Type': game_type,
+                                'Model_Type': model_name,
+                                'FP_Count': false_positives,
+                                'Total_Samples': total_samples,
+                                'FP_Rate': false_positive_rate
+                            })
 
         # Convert to DataFrame
         fp_df = pd.DataFrame(false_positive_results)
+        fp_details_df = pd.DataFrame(false_positive_details)
 
         if len(fp_df) == 0:
-            print("No false positive data available.")
-            return fp_df
+            print("\n" + "="*70)
+            print("WARNING: No false positive data available.")
+            print("="*70)
+            print("\nPossible reasons:")
+            print("1. Models perfectly rejected all impostors (unlikely)")
+            print("2. No test data available")
+            print("3. Models not trained yet")
+            print("\nPlease ensure you have run train_multiple_models() before this analysis.")
+            return pd.DataFrame()
+
+        print(f"\n" + "="*70)
+        print(f"False Positive Analysis Complete!")
+        print(f"Total records analyzed: {len(fp_df)}")
+        print(f"Total false positive occurrences: {len(fp_details_df)}")
+        print("="*70)
 
         # Save complete results to CSV
         csv_path = os.path.join(results_dir, f'false_positives_detailed_{filename}.csv')
         fp_df.to_csv(csv_path, index=False)
         print(f"Detailed false positive results saved to: {csv_path}")
 
-        # Aggregate by model type
+        # Save false positive details (only rows with FP > 0)
+        if len(fp_details_df) > 0:
+            fp_details_path = os.path.join(results_dir, f'false_positives_only_{filename}.csv')
+            fp_details_df.to_csv(fp_details_path, index=False)
+            print(f"False positive occurrences saved to: {fp_details_path}")
+
+        # REPEAT ANALYSIS: Find impostor users that appear as false positives multiple times
+        print("\n" + "="*70)
+        print("REPEAT FALSE POSITIVE ANALYSIS")
+        print("="*70)
+
+        if len(fp_details_df) > 0:
+            # Count how many times each impostor appears as a false positive
+            impostor_repeat_counts = fp_details_df.groupby(['Game_Type', 'Impostor_ID']).agg({
+                'Target_User_ID': 'count',  # How many different target users
+                'Model_Type': 'count',  # How many model-user combinations
+                'FP_Count': 'sum',  # Total number of false positive samples
+                'FP_Rate': 'mean'  # Average false positive rate
+            }).reset_index()
+            impostor_repeat_counts.columns = ['Game_Type', 'Impostor_ID', 'Num_Target_Users_Fooled',
+                                             'Num_Model_User_Combinations', 'Total_FP_Samples', 'Avg_FP_Rate']
+
+            # Sort by number of combinations (most repeat offenders first)
+            impostor_repeat_counts = impostor_repeat_counts.sort_values('Num_Model_User_Combinations', ascending=False)
+
+            repeat_csv_path = os.path.join(results_dir, f'impostor_repeat_analysis_{filename}.csv')
+            impostor_repeat_counts.to_csv(repeat_csv_path, index=False)
+            print(f"Impostor repeat analysis saved to: {repeat_csv_path}")
+
+            # Show top repeat offenders
+            print("\nTop 10 Repeat Offender Impostors (fooled multiple models/users):")
+            print("-" * 70)
+            top_repeats = impostor_repeat_counts.head(10)
+            for idx, row in top_repeats.iterrows():
+                print(f"  Impostor ID {int(row['Impostor_ID'])} ({row['Game_Type']}):")
+                print(f"    - Fooled {int(row['Num_Model_User_Combinations'])} model-user combinations")
+                print(f"    - Fooled {int(row['Num_Target_Users_Fooled'])} different target users")
+                print(f"    - Total FP samples: {int(row['Total_FP_Samples'])}")
+                print(f"    - Avg FP Rate: {row['Avg_FP_Rate']:.2%}")
+                print()
+
+            # Analyze which target users have most false positives
+            target_fp_counts = fp_details_df.groupby(['Game_Type', 'Target_User_ID']).agg({
+                'Impostor_ID': 'count',  # How many different impostors fooled this user's model
+                'Model_Type': 'nunique',  # How many different models were fooled
+                'FP_Count': 'sum',
+                'FP_Rate': 'mean'
+            }).reset_index()
+            target_fp_counts.columns = ['Game_Type', 'Target_User_ID', 'Num_Impostors_Succeeded',
+                                       'Num_Models_Fooled', 'Total_FP_Samples', 'Avg_FP_Rate']
+            target_fp_counts = target_fp_counts.sort_values('Num_Impostors_Succeeded', ascending=False)
+
+            target_csv_path = os.path.join(results_dir, f'vulnerable_users_analysis_{filename}.csv')
+            target_fp_counts.to_csv(target_csv_path, index=False)
+            print(f"Vulnerable users analysis saved to: {target_csv_path}")
+
+            print("\nTop 10 Most Vulnerable Target Users (models fooled by many impostors):")
+            print("-" * 70)
+            top_vulnerable = target_fp_counts.head(10)
+            for idx, row in top_vulnerable.iterrows():
+                print(f"  User ID {int(row['Target_User_ID'])} ({row['Game_Type']}):")
+                print(f"    - {int(row['Num_Impostors_Succeeded'])} different impostors succeeded")
+                print(f"    - {int(row['Num_Models_Fooled'])} different models were fooled")
+                print(f"    - Total FP samples: {int(row['Total_FP_Samples'])}")
+                print(f"    - Avg FP Rate: {row['Avg_FP_Rate']:.2%}")
+                print()
+
+            # Analyze by model type - which models have most false positives
+            model_fp_counts = fp_details_df.groupby(['Game_Type', 'Model_Type']).agg({
+                'Target_User_ID': 'nunique',  # How many users
+                'Impostor_ID': 'nunique',  # How many unique impostors
+                'FP_Count': 'sum',
+                'FP_Rate': 'mean'
+            }).reset_index()
+            model_fp_counts.columns = ['Game_Type', 'Model_Type', 'Num_Users_Affected',
+                                      'Num_Unique_Impostors', 'Total_FP_Samples', 'Avg_FP_Rate']
+            model_fp_counts = model_fp_counts.sort_values('Total_FP_Samples', ascending=False)
+
+            model_csv_path = os.path.join(results_dir, f'model_vulnerability_analysis_{filename}.csv')
+            model_fp_counts.to_csv(model_csv_path, index=False)
+            print(f"Model vulnerability analysis saved to: {model_csv_path}")
+
+            print("\nModels Ranked by Total False Positives:")
+            print("-" * 70)
+            for idx, row in model_fp_counts.iterrows():
+                print(f"  {row['Model_Type']} ({row['Game_Type']}):")
+                print(f"    - Total FP samples: {int(row['Total_FP_Samples'])}")
+                print(f"    - Affected {int(row['Num_Users_Affected'])} users")
+                print(f"    - Fooled by {int(row['Num_Unique_Impostors'])} unique impostors")
+                print(f"    - Avg FP Rate: {row['Avg_FP_Rate']:.2%}")
+                print()
+
+        # Aggregate by model type (original aggregations)
         model_aggregated = fp_df.groupby(['Game_Type', 'Model_Type']).agg({
             'False_Positive_Rate': ['mean', 'std', 'min', 'max'],
             'Avg_Confidence': ['mean', 'std']
@@ -1400,12 +1541,90 @@ class GameAuthenticator:
                    dpi=300, bbox_inches='tight')
         plt.show()
 
-        print(f"\nFalse Positive Analysis Summary:")
+        # Additional visualizations for repeat offenders
+        if len(fp_details_df) > 0:
+            print("\n" + "="*70)
+            print("Generating repeat offender visualizations...")
+            print("="*70)
+
+            # Visualize top repeat offender impostors
+            if len(impostor_repeat_counts) > 0:
+                top_10_repeats = impostor_repeat_counts.head(10)
+
+                plt.figure(figsize=(fig_width, fig_height))
+                colors = ['dodgerblue' if gt == 'forklift_simulator' else 'orange'
+                         for gt in top_10_repeats['Game_Type']]
+                y_pos = range(len(top_10_repeats))
+                plt.barh(y_pos, top_10_repeats['Num_Model_User_Combinations'], color=colors)
+                plt.yticks(y_pos,
+                          [f"Impostor {int(iid)} ({gt.replace('_', ' ').title()})"
+                           for iid, gt in zip(top_10_repeats['Impostor_ID'], top_10_repeats['Game_Type'])])
+                plt.xlabel('Number of Model-User Combinations Fooled')
+                plt.title('Top 10 Repeat Offender Impostors')
+                plt.grid(True, alpha=0.3, axis='x')
+                plt.tight_layout()
+
+                tikzplotlib.save(os.path.join(results_dir, f'repeat_offenders_{filename}.tex'))
+                plt.savefig(os.path.join(results_dir, f'repeat_offenders_{filename}.png'),
+                           dpi=300, bbox_inches='tight')
+                plt.show()
+
+            # Visualize vulnerable users
+            if len(target_fp_counts) > 0:
+                top_10_vulnerable = target_fp_counts.head(10)
+
+                plt.figure(figsize=(fig_width, fig_height))
+                colors = ['dodgerblue' if gt == 'forklift_simulator' else 'orange'
+                         for gt in top_10_vulnerable['Game_Type']]
+                y_pos = range(len(top_10_vulnerable))
+                plt.barh(y_pos, top_10_vulnerable['Num_Impostors_Succeeded'], color=colors)
+                plt.yticks(y_pos,
+                          [f"User {int(uid)} ({gt.replace('_', ' ').title()})"
+                           for uid, gt in zip(top_10_vulnerable['Target_User_ID'], top_10_vulnerable['Game_Type'])])
+                plt.xlabel('Number of Different Impostors Who Succeeded')
+                plt.title('Top 10 Most Vulnerable Users')
+                plt.grid(True, alpha=0.3, axis='x')
+                plt.tight_layout()
+
+                tikzplotlib.save(os.path.join(results_dir, f'most_vulnerable_users_{filename}.tex'))
+                plt.savefig(os.path.join(results_dir, f'most_vulnerable_users_{filename}.png'),
+                           dpi=300, bbox_inches='tight')
+                plt.show()
+
+            # Visualize model vulnerability
+            if len(model_fp_counts) > 0:
+                plt.figure(figsize=(fig_width, fig_height))
+
+                # Separate by game type
+                for game_type in model_fp_counts['Game_Type'].unique():
+                    game_models = model_fp_counts[model_fp_counts['Game_Type'] == game_type].head(10)
+
+                    if len(game_models) > 0:
+                        plt.figure(figsize=(fig_width, fig_height))
+                        y_pos = range(len(game_models))
+                        plt.barh(y_pos, game_models['Total_FP_Samples'],
+                                color='dodgerblue' if game_type == 'forklift_simulator' else 'orange')
+                        plt.yticks(y_pos, game_models['Model_Type'])
+                        plt.xlabel('Total False Positive Samples')
+                        plt.title(f'Model Vulnerability - {game_type.replace("_", " ").title()}')
+                        plt.grid(True, alpha=0.3, axis='x')
+                        plt.tight_layout()
+
+                        tikzplotlib.save(os.path.join(results_dir, f'model_vulnerability_{game_type}_{filename}.tex'))
+                        plt.savefig(os.path.join(results_dir, f'model_vulnerability_{game_type}_{filename}.png'),
+                                   dpi=300, bbox_inches='tight')
+                        plt.show()
+
+        print(f"\n" + "="*70)
+        print(f"FALSE POSITIVE ANALYSIS SUMMARY")
+        print(f"="*70)
         print(f"Total records analyzed: {len(fp_df)}")
+        print(f"Total false positive occurrences: {len(fp_details_df)}")
         print(f"\nMean False Positive Rate by Game Type:")
         print(fp_df.groupby('Game_Type')['False_Positive_Rate'].mean())
         print(f"\nMean False Positive Rate by Model Type:")
         print(fp_df.groupby('Model_Type')['False_Positive_Rate'].mean().sort_values(ascending=False))
+        print("="*70)
 
         return fp_df
 
