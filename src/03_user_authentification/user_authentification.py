@@ -10,15 +10,16 @@ import matplot2tikz as tikzplotlib
 matplotlib.style.use('fivethirtyeight')
 plt.rcParams.update({'font.size': 12})
 from datetime import datetime
-from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier, AdaBoostClassifier
+from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier, AdaBoostClassifier, ExtraTreesClassifier, BaggingClassifier, VotingClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.svm import SVC
 from sklearn.neighbors import KNeighborsClassifier
-from sklearn.naive_bayes import GaussianNB
+from sklearn.naive_bayes import GaussianNB, BernoulliNB
 from sklearn.tree import DecisionTreeClassifier
 from sklearn.neural_network import MLPClassifier
-from sklearn.discriminant_analysis import QuadraticDiscriminantAnalysis
+from sklearn.discriminant_analysis import QuadraticDiscriminantAnalysis, LinearDiscriminantAnalysis
 from xgboost import XGBClassifier
+from lightgbm import LGBMClassifier
 from tqdm.notebook import tqdm
 
 from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
@@ -191,18 +192,26 @@ class GameAuthenticator:
     
     def train_multiple_models(self, filename="normal", test_size=0.2, use_time_intervals=True, compare_models=True, apply_smote=False):
         """Train and compare multiple authentication models."""
-        
+
         models = {
             'RandomForest': RandomForestClassifier(n_estimators=100, random_state=SEED),
+            'ExtraTreesClassifier': ExtraTreesClassifier(bootstrap=False, max_depth=None,
+                                                         min_samples_split=2, n_estimators=800,
+                                                         random_state=SEED),
             'LogisticRegression': LogisticRegression(random_state=SEED, max_iter=1000),
-            'SVM': SVC(probability=True, random_state=SEED),
+            'SVM': SVC(kernel="rbf", C=0.025, probability=True, random_state=SEED),
             'KNN': KNeighborsClassifier(n_neighbors=5),
             'GradientBoosting': GradientBoostingClassifier(random_state=SEED),
             'AdaBoost': AdaBoostClassifier(random_state=SEED),
             'GaussianNB': GaussianNB(),
+            'BernoulliNB': BernoulliNB(),
             'DecisionTree': DecisionTreeClassifier(random_state=SEED),
             'MLP': MLPClassifier(hidden_layer_sizes=(100,), random_state=SEED, max_iter=1000),
-            'XGBoost': XGBClassifier(random_state=SEED)
+            'LinearDiscriminantAnalysis': LinearDiscriminantAnalysis(),
+            'QuadraticDiscriminantAnalysis': QuadraticDiscriminantAnalysis(store_covariance=True),
+            'XGBoost': XGBClassifier(random_state=SEED),
+            'BaggingClassifier': BaggingClassifier(random_state=SEED),
+            'LGBMClassifier': LGBMClassifier(random_state=SEED, verbose=-1)
         }
         
         self._train_game_models(
@@ -390,7 +399,185 @@ class GameAuthenticator:
                 if f1 > best_score:
                     best_score = f1
                     best_model_name = model_name
-            
+
+            # Add Voting Models
+            if compare_models and len(model_dict[user_id]) > 1:
+                # Get models sorted by F1 score
+                user_model_metrics = self.performance_metrics[
+                    (self.performance_metrics['User_ID'] == user_id) &
+                    (self.performance_metrics['Game_Type'] == game_type)
+                ].sort_values('F1', ascending=False)
+
+                # VotingAll - uses all trained models
+                try:
+                    voting_estimators_all = [(name, model_dict[user_id][name])
+                                            for name in model_dict[user_id].keys()]
+                    voting_all = VotingClassifier(estimators=voting_estimators_all, voting='hard')
+                    voting_all.fit(X_train, y_train)
+
+                    model_dict[user_id]['VotingAll'] = voting_all
+
+                    model_path = os.path.join(user_models_dir, f'VotingAll_{filename}.joblib')
+                    try:
+                        joblib.dump(voting_all, model_path)
+                    except Exception as e:
+                        pass
+
+                    y_pred = voting_all.predict(X_test)
+                    y_prob = voting_all.predict_proba(X_test)[:, 1] if hasattr(voting_all, "predict_proba") else None
+
+                    accuracy = accuracy_score(y_test, y_pred)
+                    precision = precision_score(y_test, y_pred, zero_division=0)
+                    recall = recall_score(y_test, y_pred, zero_division=0)
+                    f1 = f1_score(y_test, y_pred, zero_division=0)
+
+                    tn, fp, fn, tp = confusion_matrix(y_test, y_pred, labels=[0, 1]).ravel()
+                    far = fp / (fp + tn) if (fp + tn) > 0 else 0
+                    frr = fn / (fn + tp) if (fn + tp) > 0 else 0
+
+                    auc_value = None
+                    if y_prob is not None:
+                        fpr, tpr, _ = roc_curve(y_test, y_prob)
+                        auc_value = auc(fpr, tpr)
+
+                    self.performance_metrics = pd.concat([
+                        self.performance_metrics,
+                        pd.DataFrame({
+                            'User_ID': [user_id],
+                            'Game_Type': [game_type],
+                            'Model_Type': ['VotingAll'],
+                            'Accuracy': [accuracy],
+                            'Precision': [precision],
+                            'Recall': [recall],
+                            'F1': [f1],
+                            'AUC': [auc_value],
+                            'FAR': [far],
+                            'FRR': [frr]
+                        })
+                    ], ignore_index=True)
+
+                    if f1 > best_score:
+                        best_score = f1
+                        best_model_name = 'VotingAll'
+                except Exception as e:
+                    pass
+
+                # VotingTop3 - uses top 3 models
+                if len(user_model_metrics) >= 3:
+                    try:
+                        top3_models = user_model_metrics.head(3)['Model_Type'].values
+                        voting_estimators_top3 = [(name, model_dict[user_id][name])
+                                                 for name in top3_models if name in model_dict[user_id]]
+
+                        if len(voting_estimators_top3) >= 2:
+                            voting_top3 = VotingClassifier(estimators=voting_estimators_top3, voting='hard')
+                            voting_top3.fit(X_train, y_train)
+
+                            model_dict[user_id]['VotingTop3'] = voting_top3
+
+                            model_path = os.path.join(user_models_dir, f'VotingTop3_{filename}.joblib')
+                            try:
+                                joblib.dump(voting_top3, model_path)
+                            except Exception as e:
+                                pass
+
+                            y_pred = voting_top3.predict(X_test)
+                            y_prob = voting_top3.predict_proba(X_test)[:, 1] if hasattr(voting_top3, "predict_proba") else None
+
+                            accuracy = accuracy_score(y_test, y_pred)
+                            precision = precision_score(y_test, y_pred, zero_division=0)
+                            recall = recall_score(y_test, y_pred, zero_division=0)
+                            f1 = f1_score(y_test, y_pred, zero_division=0)
+
+                            tn, fp, fn, tp = confusion_matrix(y_test, y_pred, labels=[0, 1]).ravel()
+                            far = fp / (fp + tn) if (fp + tn) > 0 else 0
+                            frr = fn / (fn + tp) if (fn + tp) > 0 else 0
+
+                            auc_value = None
+                            if y_prob is not None:
+                                fpr, tpr, _ = roc_curve(y_test, y_prob)
+                                auc_value = auc(fpr, tpr)
+
+                            self.performance_metrics = pd.concat([
+                                self.performance_metrics,
+                                pd.DataFrame({
+                                    'User_ID': [user_id],
+                                    'Game_Type': [game_type],
+                                    'Model_Type': ['VotingTop3'],
+                                    'Accuracy': [accuracy],
+                                    'Precision': [precision],
+                                    'Recall': [recall],
+                                    'F1': [f1],
+                                    'AUC': [auc_value],
+                                    'FAR': [far],
+                                    'FRR': [frr]
+                                })
+                            ], ignore_index=True)
+
+                            if f1 > best_score:
+                                best_score = f1
+                                best_model_name = 'VotingTop3'
+                    except Exception as e:
+                        pass
+
+                # VotingTop5 - uses top 5 models
+                if len(user_model_metrics) >= 5:
+                    try:
+                        top5_models = user_model_metrics.head(5)['Model_Type'].values
+                        voting_estimators_top5 = [(name, model_dict[user_id][name])
+                                                 for name in top5_models if name in model_dict[user_id]]
+
+                        if len(voting_estimators_top5) >= 2:
+                            voting_top5 = VotingClassifier(estimators=voting_estimators_top5, voting='hard')
+                            voting_top5.fit(X_train, y_train)
+
+                            model_dict[user_id]['VotingTop5'] = voting_top5
+
+                            model_path = os.path.join(user_models_dir, f'VotingTop5_{filename}.joblib')
+                            try:
+                                joblib.dump(voting_top5, model_path)
+                            except Exception as e:
+                                pass
+
+                            y_pred = voting_top5.predict(X_test)
+                            y_prob = voting_top5.predict_proba(X_test)[:, 1] if hasattr(voting_top5, "predict_proba") else None
+
+                            accuracy = accuracy_score(y_test, y_pred)
+                            precision = precision_score(y_test, y_pred, zero_division=0)
+                            recall = recall_score(y_test, y_pred, zero_division=0)
+                            f1 = f1_score(y_test, y_pred, zero_division=0)
+
+                            tn, fp, fn, tp = confusion_matrix(y_test, y_pred, labels=[0, 1]).ravel()
+                            far = fp / (fp + tn) if (fp + tn) > 0 else 0
+                            frr = fn / (fn + tp) if (fn + tp) > 0 else 0
+
+                            auc_value = None
+                            if y_prob is not None:
+                                fpr, tpr, _ = roc_curve(y_test, y_prob)
+                                auc_value = auc(fpr, tpr)
+
+                            self.performance_metrics = pd.concat([
+                                self.performance_metrics,
+                                pd.DataFrame({
+                                    'User_ID': [user_id],
+                                    'Game_Type': [game_type],
+                                    'Model_Type': ['VotingTop5'],
+                                    'Accuracy': [accuracy],
+                                    'Precision': [precision],
+                                    'Recall': [recall],
+                                    'F1': [f1],
+                                    'AUC': [auc_value],
+                                    'FAR': [far],
+                                    'FRR': [frr]
+                                })
+                            ], ignore_index=True)
+
+                            if f1 > best_score:
+                                best_score = f1
+                                best_model_name = 'VotingTop5'
+                    except Exception as e:
+                        pass
+
             if best_model_name:
                 self.best_models[game_type][user_id] = best_model_name
                 
@@ -969,53 +1156,319 @@ class GameAuthenticator:
         
         return final_is_genuine, overall_confidence, voting_stats
 
-    def analyze_voting_sample_effect_by_user(self, max_samples=None, voting_threshold=0.5, model_name="RandomForest", filename="initial"):
-        results_dir = os.path.join('../../results', 'user_authentification', 'training_evaluation')
+    def analyze_false_positives_across_models(self, filename="normal"):
+        """
+        Analyze which users (imposters) the authentication models incorrectly identify as genuine (false positives).
+        This method compares across models and across users, then plots and saves the results as TeX and CSV.
+
+        Args:
+            filename (str): Identifier for saving results
+
+        Returns:
+            pd.DataFrame: DataFrame containing false positive analysis results
+        """
+        results_dir = os.path.join('../../results', 'user_authentification', 'false_positive_analysis')
         os.makedirs(results_dir, exist_ok=True)
-        
-        output_prefix = f"voting_effect_{filename}_{model_name}"
-        
-        results = []
-        user_results_by_game = {'forklift_simulator': {}, 'beat_saber': {}}
-        
+
+        false_positive_results = []
+
+        # Iterate through both game types
         for game_type in ['forklift_simulator', 'beat_saber']:
-            
             if game_type == 'forklift_simulator':
                 game_user_ids = self.forklift_user_ids
                 game_test_sets = self.forklift_test_sets
             else:
                 game_user_ids = self.beat_saber_user_ids
                 game_test_sets = self.beat_saber_test_sets
-            
+
+            # Get all unique model types for this game
+            game_models = self.performance_metrics[
+                self.performance_metrics['Game_Type'] == game_type
+            ]['Model_Type'].unique()
+
+            # For each target user
+            for user_id in tqdm(game_user_ids, desc=f"Analyzing {game_type}"):
+                if user_id not in game_test_sets:
+                    continue
+
+                test_data = game_test_sets[user_id]
+                impostor_test = test_data[test_data['is_genuine'] == 0]
+
+                if len(impostor_test) == 0:
+                    continue
+
+                impostor_ids = impostor_test['original_id'].unique()
+
+                # For each model
+                for model_name in game_models:
+                    model_path = os.path.join('../../models', 'user_authentification', 'training_evaluation',
+                                            game_type, f'user_{user_id}',
+                                            f'{model_name}_{filename}.joblib')
+
+                    if not os.path.exists(model_path):
+                        continue
+
+                    try:
+                        model = joblib.load(model_path)
+                    except Exception as e:
+                        continue
+
+                    # For each impostor ID
+                    for impostor_id in impostor_ids:
+                        impostor_samples = impostor_test[impostor_test['original_id'] == impostor_id]
+
+                        if len(impostor_samples) == 0:
+                            continue
+
+                        # Get predictions for all impostor samples
+                        X_impostor = impostor_samples.drop(columns=['is_genuine', 'original_id', 'time_interval'])
+                        y_pred = model.predict(X_impostor)
+
+                        # Calculate false positive rate for this impostor
+                        false_positives = np.sum(y_pred == 1)  # Predicted as genuine
+                        total_samples = len(y_pred)
+                        false_positive_rate = false_positives / total_samples if total_samples > 0 else 0
+
+                        # Get confidence scores if available
+                        if hasattr(model, 'predict_proba'):
+                            y_prob = model.predict_proba(X_impostor)[:, 1]
+                            avg_confidence = np.mean(y_prob)
+                        else:
+                            avg_confidence = None
+
+                        false_positive_results.append({
+                            'Target_User_ID': user_id,
+                            'Impostor_ID': impostor_id,
+                            'Game_Type': game_type,
+                            'Model_Type': model_name,
+                            'Total_Impostor_Samples': total_samples,
+                            'False_Positives': false_positives,
+                            'False_Positive_Rate': false_positive_rate,
+                            'Avg_Confidence': avg_confidence
+                        })
+
+        # Convert to DataFrame
+        fp_df = pd.DataFrame(false_positive_results)
+
+        if len(fp_df) == 0:
+            print("No false positive data available.")
+            return fp_df
+
+        # Save complete results to CSV
+        csv_path = os.path.join(results_dir, f'false_positives_detailed_{filename}.csv')
+        fp_df.to_csv(csv_path, index=False)
+        print(f"Detailed false positive results saved to: {csv_path}")
+
+        # Aggregate by model type
+        model_aggregated = fp_df.groupby(['Game_Type', 'Model_Type']).agg({
+            'False_Positive_Rate': ['mean', 'std', 'min', 'max'],
+            'Avg_Confidence': ['mean', 'std']
+        }).reset_index()
+        model_aggregated.columns = ['_'.join(col).strip('_') for col in model_aggregated.columns.values]
+        model_aggregated_path = os.path.join(results_dir, f'false_positives_by_model_{filename}.csv')
+        model_aggregated.to_csv(model_aggregated_path, index=False)
+
+        # Aggregate by target user
+        user_aggregated = fp_df.groupby(['Game_Type', 'Target_User_ID']).agg({
+            'False_Positive_Rate': ['mean', 'std', 'min', 'max']
+        }).reset_index()
+        user_aggregated.columns = ['_'.join(col).strip('_') for col in user_aggregated.columns.values]
+        user_aggregated_path = os.path.join(results_dir, f'false_positives_by_user_{filename}.csv')
+        user_aggregated.to_csv(user_aggregated_path, index=False)
+
+        # Aggregate by impostor
+        impostor_aggregated = fp_df.groupby(['Game_Type', 'Impostor_ID']).agg({
+            'False_Positive_Rate': ['mean', 'std', 'min', 'max']
+        }).reset_index()
+        impostor_aggregated.columns = ['_'.join(col).strip('_') for col in impostor_aggregated.columns.values]
+        impostor_aggregated_path = os.path.join(results_dir, f'false_positives_by_impostor_{filename}.csv')
+        impostor_aggregated.to_csv(impostor_aggregated_path, index=False)
+
+        # Create visualizations
+        # 1. False positive rate by model across game types
+        for game_type in fp_df['Game_Type'].unique():
+            game_data = fp_df[fp_df['Game_Type'] == game_type]
+
+            plt.figure(figsize=(fig_width, fig_height))
+            model_fp_rates = game_data.groupby('Model_Type')['False_Positive_Rate'].mean().sort_values(ascending=False)
+
+            plt.bar(range(len(model_fp_rates)), model_fp_rates.values)
+            plt.xticks(range(len(model_fp_rates)), model_fp_rates.index, rotation=45, ha='right')
+            plt.ylabel('Mean False Positive Rate')
+            plt.title(f'False Positive Rate by Model - {game_type.replace("_", " ").title()}')
+            plt.grid(True, alpha=0.3, axis='y')
+            plt.tight_layout()
+
+            tikzplotlib.save(os.path.join(results_dir, f'fp_rate_by_model_{game_type}_{filename}.tex'))
+            plt.savefig(os.path.join(results_dir, f'fp_rate_by_model_{game_type}_{filename}.png'),
+                       dpi=300, bbox_inches='tight')
+            plt.show()
+
+        # 2. Heatmap of false positive rates: Target User vs Impostor ID (for each game type)
+        for game_type in fp_df['Game_Type'].unique():
+            game_data = fp_df[fp_df['Game_Type'] == game_type]
+
+            # Average across all models
+            heatmap_data = game_data.groupby(['Target_User_ID', 'Impostor_ID'])['False_Positive_Rate'].mean().unstack(fill_value=0)
+
+            if heatmap_data.shape[0] > 0 and heatmap_data.shape[1] > 0:
+                plt.figure(figsize=(fig_width, fig_height))
+                sns.heatmap(heatmap_data, cmap='YlOrRd', annot=False, fmt='.2f', cbar_kws={'label': 'False Positive Rate'})
+                plt.xlabel('Impostor ID')
+                plt.ylabel('Target User ID')
+                plt.title(f'False Positive Rate Heatmap - {game_type.replace("_", " ").title()}')
+                plt.tight_layout()
+
+                plt.savefig(os.path.join(results_dir, f'fp_heatmap_{game_type}_{filename}.png'),
+                           dpi=300, bbox_inches='tight')
+                plt.show()
+
+        # 3. Distribution of false positive rates across models
+        plt.figure(figsize=(fig_width, fig_height))
+        for game_type in fp_df['Game_Type'].unique():
+            game_data = fp_df[fp_df['Game_Type'] == game_type]
+            plt.hist(game_data['False_Positive_Rate'], alpha=0.5, label=game_type.replace('_', ' ').title(), bins=20)
+
+        plt.xlabel('False Positive Rate')
+        plt.ylabel('Frequency')
+        plt.title('Distribution of False Positive Rates')
+        plt.legend()
+        plt.grid(True, alpha=0.3)
+        plt.tight_layout()
+
+        tikzplotlib.save(os.path.join(results_dir, f'fp_rate_distribution_{filename}.tex'))
+        plt.savefig(os.path.join(results_dir, f'fp_rate_distribution_{filename}.png'),
+                   dpi=300, bbox_inches='tight')
+        plt.show()
+
+        # 4. Box plot of false positive rates by model
+        for game_type in fp_df['Game_Type'].unique():
+            game_data = fp_df[fp_df['Game_Type'] == game_type]
+
+            plt.figure(figsize=(fig_width, fig_height))
+            game_data.boxplot(column='False_Positive_Rate', by='Model_Type', figsize=(fig_width, fig_height))
+            plt.xticks(rotation=45, ha='right')
+            plt.xlabel('Model Type')
+            plt.ylabel('False Positive Rate')
+            plt.title(f'False Positive Rate Distribution by Model - {game_type.replace("_", " ").title()}')
+            plt.suptitle('')  # Remove default title
+            plt.grid(True, alpha=0.3, axis='y')
+            plt.tight_layout()
+
+            tikzplotlib.save(os.path.join(results_dir, f'fp_boxplot_{game_type}_{filename}.tex'))
+            plt.savefig(os.path.join(results_dir, f'fp_boxplot_{game_type}_{filename}.png'),
+                       dpi=300, bbox_inches='tight')
+            plt.show()
+
+        # 5. Top 10 most vulnerable users (highest avg FP rate)
+        top_vulnerable = user_aggregated.nlargest(10, 'False_Positive_Rate_mean')
+
+        plt.figure(figsize=(fig_width, fig_height))
+        colors = ['dodgerblue' if gt == 'forklift_simulator' else 'orange'
+                 for gt in top_vulnerable['Game_Type']]
+        plt.barh(range(len(top_vulnerable)), top_vulnerable['False_Positive_Rate_mean'], color=colors)
+        plt.yticks(range(len(top_vulnerable)),
+                  [f"User {int(uid)} ({gt.replace('_', ' ').title()})"
+                   for uid, gt in zip(top_vulnerable['Target_User_ID'], top_vulnerable['Game_Type'])])
+        plt.xlabel('Mean False Positive Rate')
+        plt.title('Top 10 Most Vulnerable Users (Highest False Positive Rates)')
+        plt.grid(True, alpha=0.3, axis='x')
+        plt.tight_layout()
+
+        tikzplotlib.save(os.path.join(results_dir, f'top_vulnerable_users_{filename}.tex'))
+        plt.savefig(os.path.join(results_dir, f'top_vulnerable_users_{filename}.png'),
+                   dpi=300, bbox_inches='tight')
+        plt.show()
+
+        # 6. Most successful impostors (who fool the system most often)
+        top_impostors = impostor_aggregated.nlargest(10, 'False_Positive_Rate_mean')
+
+        plt.figure(figsize=(fig_width, fig_height))
+        colors = ['dodgerblue' if gt == 'forklift_simulator' else 'orange'
+                 for gt in top_impostors['Game_Type']]
+        plt.barh(range(len(top_impostors)), top_impostors['False_Positive_Rate_mean'], color=colors)
+        plt.yticks(range(len(top_impostors)),
+                  [f"User {int(uid)} ({gt.replace('_', ' ').title()})"
+                   for uid, gt in zip(top_impostors['Impostor_ID'], top_impostors['Game_Type'])])
+        plt.xlabel('Mean False Positive Rate (as Impostor)')
+        plt.title('Top 10 Most Successful Impostors (Highest False Acceptance Rates)')
+        plt.grid(True, alpha=0.3, axis='x')
+        plt.tight_layout()
+
+        tikzplotlib.save(os.path.join(results_dir, f'top_successful_impostors_{filename}.tex'))
+        plt.savefig(os.path.join(results_dir, f'top_successful_impostors_{filename}.png'),
+                   dpi=300, bbox_inches='tight')
+        plt.show()
+
+        print(f"\nFalse Positive Analysis Summary:")
+        print(f"Total records analyzed: {len(fp_df)}")
+        print(f"\nMean False Positive Rate by Game Type:")
+        print(fp_df.groupby('Game_Type')['False_Positive_Rate'].mean())
+        print(f"\nMean False Positive Rate by Model Type:")
+        print(fp_df.groupby('Model_Type')['False_Positive_Rate'].mean().sort_values(ascending=False))
+
+        return fp_df
+
+    def analyze_voting_sample_effect_by_user(self, max_samples=None, voting_threshold=0.5, model_name="RandomForest", filename="initial"):
+        """
+        Analyze how voting accuracy changes as more samples are accumulated.
+        Fixed to use sequential prediction with cumulative voting instead of re-predicting on same samples.
+
+        Args:
+            max_samples (int): Maximum number of samples to analyze
+            voting_threshold (float): Threshold for voting decision (0.5 = majority)
+            model_name (str): Name of the model to use
+            filename (str): Identifier for the saved models
+
+        Returns:
+            pd.DataFrame: Results dataframe
+        """
+        results_dir = os.path.join('../../results', 'user_authentification', 'training_evaluation')
+        os.makedirs(results_dir, exist_ok=True)
+
+        output_prefix = f"voting_effect_{filename}_{model_name}"
+
+        results = []
+        user_results_by_game = {'forklift_simulator': {}, 'beat_saber': {}}
+
+        for game_type in ['forklift_simulator', 'beat_saber']:
+
+            if game_type == 'forklift_simulator':
+                game_user_ids = self.forklift_user_ids
+                game_test_sets = self.forklift_test_sets
+            else:
+                game_user_ids = self.beat_saber_user_ids
+                game_test_sets = self.beat_saber_test_sets
+
             for user_id in game_user_ids:
                 if user_id not in game_test_sets:
                     continue
-                    
-                model_path = os.path.join('../../models', 'user_authentification', 'training_evaluation', 
-                                        game_type, f'user_{user_id}', 
+
+                model_path = os.path.join('../../models', 'user_authentification', 'training_evaluation',
+                                        game_type, f'user_{user_id}',
                                         f'{model_name}_{filename}.joblib')
-                
+
                 if not os.path.exists(model_path):
                     continue
-                
+
                 test_data = game_test_sets[user_id]
-                
+
                 try:
                     loaded_model = joblib.load(model_path)
                 except Exception as e:
                     continue
-                
+
                 genuine_test = test_data[test_data['is_genuine'] == 1].reset_index(drop=True)
-                
+
                 impostor_test_df = test_data[test_data['is_genuine'] == 0]
                 impostor_ids = impostor_test_df['original_id'].unique()
-                
+
                 if len(genuine_test) < 3:
                     continue
-                    
+
                 if len(impostor_ids) == 0:
                     continue
-                
+
                 if game_type == 'forklift_simulator':
                     if user_id not in self.forklift_models:
                         self.forklift_models[user_id] = {}
@@ -1024,52 +1477,65 @@ class GameAuthenticator:
                     if user_id not in self.beat_saber_models:
                         self.beat_saber_models[user_id] = {}
                     self.beat_saber_models[user_id][model_name] = loaded_model
-                
+
                 self.best_models[game_type][user_id] = model_name
-                
+
                 user_results_by_game[game_type][user_id] = []
-                
+
                 user_max_samples = len(genuine_test)
-                actual_sample_sizes = range(1, min(max_samples or 10, user_max_samples) + 1)
-                
-                for n_samples in actual_sample_sizes:
-                    
-                    group = genuine_test.iloc[:n_samples]
-                    group_features = group.drop(columns=['is_genuine', 'original_id', 'time_interval'])
-                    
-                    genuine_votes = 0
-                    for _, sample in group_features.iterrows():
+                actual_max_samples = min(max_samples or 10, user_max_samples)
+
+                # PRE-COMPUTE all predictions once for genuine samples
+                genuine_predictions = []
+                genuine_features = genuine_test.drop(columns=['is_genuine', 'original_id', 'time_interval'])
+
+                for idx, sample in genuine_features.iterrows():
+                    is_genuine, confidence = self.authenticate_user(
+                        user_id, sample, game_type, filename=filename, model_name=model_name
+                    )
+                    genuine_predictions.append(is_genuine)
+
+                # PRE-COMPUTE all predictions for impostor samples by impostor ID
+                impostor_predictions_by_id = {}
+                for impostor_id in impostor_ids:
+                    impostor_samples = impostor_test_df[impostor_test_df['original_id'] == impostor_id].reset_index(drop=True)
+
+                    if len(impostor_samples) == 0:
+                        continue
+
+                    impostor_features = impostor_samples.drop(columns=['is_genuine', 'original_id', 'time_interval'])
+
+                    predictions = []
+                    for idx, sample in impostor_features.iterrows():
                         is_genuine, confidence = self.authenticate_user(
                             user_id, sample, game_type, filename=filename, model_name=model_name
                         )
-                        if is_genuine:
-                            genuine_votes += 1
-                    
-                    genuine_percentage = genuine_votes / len(group_features)
+                        predictions.append(is_genuine)
+
+                    impostor_predictions_by_id[impostor_id] = predictions
+
+                # Now analyze voting effect with CUMULATIVE predictions
+                for n_samples in range(1, actual_max_samples + 1):
+                    # For genuine user: use first n predictions
+                    cumulative_genuine_predictions = genuine_predictions[:n_samples]
+                    genuine_votes = sum(cumulative_genuine_predictions)
+                    genuine_percentage = genuine_votes / n_samples
                     genuine_accuracy = 1 if genuine_percentage >= voting_threshold else 0
-                    
+
+                    # For impostors: use first n predictions for each impostor
                     impostor_accuracy_by_id = {}
-                    
-                    for impostor_id in impostor_ids:
-                        impostor_samples = impostor_test_df[impostor_test_df['original_id'] == impostor_id].reset_index(drop=True)
-                        
-                        if len(impostor_samples) < n_samples:
+
+                    for impostor_id, predictions in impostor_predictions_by_id.items():
+                        if len(predictions) < n_samples:
                             continue
-                        
-                        group = impostor_samples.iloc[:n_samples]
-                        group_features = group.drop(columns=['is_genuine', 'original_id', 'time_interval'])
-                        
-                        genuine_votes = 0
-                        for _, sample in group_features.iterrows():
-                            is_genuine, confidence = self.authenticate_user(
-                                user_id, sample, game_type, filename=filename, model_name=model_name
-                            )
-                            if is_genuine:
-                                genuine_votes += 1
-                        
-                        genuine_percentage = genuine_votes / len(group_features)
-                        impostor_accuracy_by_id[impostor_id] = 1 if genuine_percentage < voting_threshold else 0
-                    
+
+                        cumulative_impostor_predictions = predictions[:n_samples]
+                        impostor_genuine_votes = sum(cumulative_impostor_predictions)
+                        impostor_genuine_percentage = impostor_genuine_votes / n_samples
+
+                        # Impostor is correctly rejected if genuine_percentage < voting_threshold
+                        impostor_accuracy_by_id[impostor_id] = 1 if impostor_genuine_percentage < voting_threshold else 0
+
                     all_impostor_acc = list(impostor_accuracy_by_id.values())
                     avg_impostor_acc = sum(all_impostor_acc) / len(all_impostor_acc) if all_impostor_acc else 0
                     overall_acc = (genuine_accuracy + avg_impostor_acc) / 2
@@ -1082,9 +1548,10 @@ class GameAuthenticator:
                         'Genuine_Accuracy': genuine_accuracy,
                         'Impostor_Accuracy': avg_impostor_acc,
                         'Overall_Accuracy': overall_acc,
-                        'Num_Impostor_IDs': len(impostor_accuracy_by_id)
+                        'Num_Impostor_IDs': len(impostor_accuracy_by_id),
+                        'Genuine_Percentage': genuine_percentage
                     }
-                    
+
                     user_results_by_game[game_type][user_id].append(result)
                     results.append(result)
         
