@@ -1,0 +1,759 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[english]{babel}
+\usepackage{amsmath}
+\usepackage{amsfonts}
+\usepackage{amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{geometry}
+\geometry{margin=1in}
+
+\title{VR User Authentication System:\\
+Complete Documentation}
+\author{VR Authentication Research Team}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+\tableofcontents
+\newpage
+
+\section{Introduction}
+
+This document provides comprehensive documentation for the VR User Authentication System, which uses behavioral biometrics extracted from Virtual Reality gameplay to authenticate users. The system employs machine learning models to distinguish between genuine users and imposters based on their movement patterns and interaction behaviors in VR environments.
+
+\subsection{System Overview}
+
+The authentication system analyzes user behavior in two VR games:
+\begin{itemize}
+    \item \textbf{Forklift Simulator}: A slow-paced VR environment
+    \item \textbf{Beat Saber}: A fast-paced rhythm game
+\end{itemize}
+
+The system supports multiple authentication modes:
+\begin{itemize}
+    \item Single-sample authentication
+    \item Multi-sample voting authentication
+    \item Hierarchical clustering-based authentication
+\end{itemize}
+
+\section{Data Preprocessing}
+
+\subsection{Feature Extraction}
+
+The system extracts behavioral features from raw VR sensor data. Features are computed in time windows (default: 10-second intervals) and include:
+
+\subsubsection{Movement Features}
+\begin{itemize}
+    \item \textbf{Head Tracking}: Position (x, y, z), velocity, acceleration, jerk
+    \item \textbf{Hand Tracking}: Left and right hand positions, velocities, accelerations
+    \item \textbf{Body Metrics}: Head height, arm lengths, shoulder width
+\end{itemize}
+
+\subsubsection{Interaction Features}
+\begin{itemize}
+    \item \textbf{Spatial Metrics}: Distances between hands, distance from head to hands
+    \item \textbf{Angular Metrics}: Head orientation (pitch, yaw, roll)
+    \item \textbf{Play Area}: Spatial boundaries of user movement
+\end{itemize}
+
+\subsubsection{Optional Network Traffic Features}
+When enabled, the system also incorporates network traffic characteristics:
+\begin{itemize}
+    \item Packet rates
+    \item Bandwidth usage patterns
+    \item Connection timing metrics
+\end{itemize}
+
+\subsection{Data Normalization}
+
+All features are normalized using MinMax scaling to ensure features are on comparable scales:
+
+\begin{equation}
+x_{normalized} = \frac{x - x_{min}}{x_{max} - x_{min}}
+\end{equation}
+
+\subsection{Feature Engineering}
+
+Derived features include:
+\begin{itemize}
+    \item Velocity: $v(t) = \frac{p(t) - p(t-1)}{\Delta t}$
+    \item Acceleration: $a(t) = \frac{v(t) - v(t-1)}{\Delta t}$
+    \item Jerk: $j(t) = \frac{a(t) - a(t-1)}{\Delta t}$
+\end{itemize}
+
+\section{Data Splitting Strategy}
+
+\subsection{Training and Testing Split}
+
+The system uses a sophisticated data splitting approach to ensure robust evaluation:
+
+\subsubsection{Time-Based Splitting}
+When \texttt{use\_time\_intervals=True}:
+\begin{enumerate}
+    \item Data is divided by time intervals (10-second windows)
+    \item First 80\% of time intervals → Training set
+    \item Remaining 20\% of time intervals → Testing set
+    \item Ensures temporal validity of the model
+\end{enumerate}
+
+\subsubsection{Random Splitting}
+When \texttt{use\_time\_intervals=False}:
+\begin{enumerate}
+    \item Genuine samples: 80/20 random split
+    \item Impostor samples: Split by impostor ID
+    \begin{itemize}
+        \item 10\% of impostor IDs → Test-only impostors
+        \item Remaining 90\% → Training impostors
+        \item Additional 10\% of training impostor data → Extra test samples
+    \end{itemize}
+\end{enumerate}
+
+\subsection{Impostor Selection}
+
+For each target user $u_i$:
+\begin{algorithm}[H]
+\caption{Impostor Sample Selection}
+\begin{algorithmic}
+\STATE $U = \{u_1, u_2, \ldots, u_n\}$ \COMMENT{All users}
+\STATE $U_{impostor} = U \setminus \{u_i\}$ \COMMENT{All users except target}
+\STATE $n_{impostor} = 60$ \COMMENT{Default number of impostor samples}
+\STATE Sample $n_{impostor}$ samples from $U_{impostor}$ (with/without replacement)
+\STATE Assign random impostor IDs from $U_{impostor}$ to each sample
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Class Balancing with SMOTE}
+
+Optional SMOTE (Synthetic Minority Over-sampling Technique) can be applied to balance classes:
+
+\begin{itemize}
+    \item Identifies minority class (typically genuine samples)
+    \item Generates synthetic samples using k-nearest neighbors
+    \item Balances class distribution to 50/50
+\end{itemize}
+
+SMOTE equation for synthetic sample generation:
+\begin{equation}
+x_{synthetic} = x_i + \lambda \cdot (x_{neighbor} - x_i), \quad \lambda \in [0, 1]
+\end{equation}
+
+\section{Machine Learning Models}
+
+\subsection{Model Architecture}
+
+The system employs 16 different classification models to compare performance:
+
+\subsubsection{Ensemble Methods}
+\begin{enumerate}
+    \item \textbf{Random Forest}: 100 trees with bootstrap sampling
+    \begin{equation}
+    \hat{y} = \frac{1}{T} \sum_{t=1}^{T} h_t(x)
+    \end{equation}
+
+    \item \textbf{Extra Trees}: 800 trees, optimized hyperparameters
+    \begin{itemize}
+        \item bootstrap = False
+        \item max\_depth = None
+        \item min\_samples\_split = 2
+    \end{itemize}
+
+    \item \textbf{Gradient Boosting}: Sequential additive model
+    \begin{equation}
+    F_m(x) = F_{m-1}(x) + \gamma_m h_m(x)
+    \end{equation}
+
+    \item \textbf{AdaBoost}: Adaptive boosting with weighted voting
+    \item \textbf{Bagging Classifier}: Bootstrap aggregating
+    \item \textbf{XGBoost}: Extreme gradient boosting
+    \item \textbf{LightGBM}: Light gradient boosting machine
+\end{enumerate}
+
+\subsubsection{Linear Models}
+\begin{enumerate}
+    \item \textbf{Logistic Regression}:
+    \begin{equation}
+    P(y=1|x) = \frac{1}{1 + e^{-(\beta_0 + \beta^T x)}}
+    \end{equation}
+
+    \item \textbf{Linear Discriminant Analysis (LDA)}:
+    \begin{equation}
+    \delta_k(x) = x^T \Sigma^{-1} \mu_k - \frac{1}{2} \mu_k^T \Sigma^{-1} \mu_k + \log(\pi_k)
+    \end{equation}
+
+    \item \textbf{Quadratic Discriminant Analysis (QDA)}: Class-specific covariance matrices
+\end{enumerate}
+
+\subsubsection{Non-Linear Models}
+\begin{enumerate}
+    \item \textbf{Support Vector Machine (SVM)}:
+    \begin{itemize}
+        \item Kernel: Radial Basis Function (RBF)
+        \item C = 0.025
+    \end{itemize}
+    \begin{equation}
+    K(x_i, x_j) = \exp(-\gamma \|x_i - x_j\|^2)
+    \end{equation}
+
+    \item \textbf{K-Nearest Neighbors (KNN)}: k = 5
+    \begin{equation}
+    \hat{y} = \text{mode}\{y_i : x_i \in N_k(x)\}
+    \end{equation}
+
+    \item \textbf{Decision Tree}: CART algorithm
+    \item \textbf{Naive Bayes}: Gaussian and Bernoulli variants
+\end{enumerate}
+
+\subsubsection{Neural Networks}
+\begin{enumerate}
+    \item \textbf{Multi-Layer Perceptron (MLP)}:
+    \begin{itemize}
+        \item Hidden layers: (100,)
+        \item Activation: ReLU
+        \item Solver: Adam optimizer
+    \end{itemize}
+\end{enumerate}
+
+\subsection{Voting Models}
+
+Three ensemble voting models combine predictions from individual classifiers:
+
+\subsubsection{VotingAll}
+Combines predictions from all 15 base models using hard voting:
+\begin{equation}
+\hat{y} = \text{mode}\{\hat{y}_1, \hat{y}_2, \ldots, \hat{y}_{15}\}
+\end{equation}
+
+\subsubsection{VotingTop3}
+Uses the top 3 models (by F1 score) for voting:
+\begin{enumerate}
+    \item Models ranked by F1 score on validation data
+    \item Top 3 selected for each user
+    \item Hard voting applied
+\end{enumerate}
+
+\subsubsection{VotingTop5}
+Uses the top 5 models (by F1 score) for voting, following the same principle as VotingTop3.
+
+\subsection{Model Selection}
+
+For each user, the best model is selected based on F1 score:
+\begin{equation}
+F1 = 2 \cdot \frac{\text{Precision} \cdot \text{Recall}}{\text{Precision} + \text{Recall}}
+\end{equation}
+
+Where:
+\begin{align}
+\text{Precision} &= \frac{TP}{TP + FP} \\
+\text{Recall} &= \frac{TP}{TP + FN}
+\end{align}
+
+\section{Creating Impostors}
+
+The system creates realistic impostor samples using three methods:
+
+\subsection{Physical Attribute Impostors}
+
+Modifies physical characteristics to match target user:
+
+\begin{algorithm}[H]
+\caption{Physical Attribute Transformation}
+\begin{algorithmic}
+\STATE \textbf{Input:} Base user data $D_b$, Target user attributes $A_t$, Adaptation factor $\alpha$
+\STATE \textbf{Output:} Modified impostor data $D_i$
+\STATE
+\STATE Extract base attributes: $h_b, l_b, w_b$ (height, arm length, shoulder width)
+\STATE Extract target attributes: $h_t, l_t, w_t$
+\STATE
+\FOR{each attribute $a \in \{h, l, w\}$}
+    \STATE $scale_a = 1 + \alpha \cdot (\frac{a_t}{a_b} - 1)$
+    \STATE Apply scaling to corresponding VR positions
+\ENDFOR
+\end{algorithmic}
+\end{algorithm}
+
+Scaling equations:
+\begin{align}
+\text{Height scale} &= 1 + \alpha \cdot \left(\frac{h_{target}}{h_{base}} - 1\right) \\
+\text{Arm scale} &= 1 + \alpha \cdot \left(\frac{l_{target}}{l_{base}} - 1\right) \\
+\text{Shoulder scale} &= 1 + \alpha \cdot \left(\frac{w_{target}}{w_{base}} - 1\right)
+\end{align}
+
+where $\alpha \in [0.7, 0.9]$ is the adaptation factor.
+
+\subsection{Movement Pattern Impostors}
+
+Modifies velocity and jerk characteristics:
+
+\begin{algorithm}[H]
+\caption{Movement Pattern Transformation}
+\begin{algorithmic}
+\STATE \textbf{Input:} Base user data $D_b$, Target movement patterns $M_t$
+\STATE
+\STATE Compute base velocities: $v_b$
+\STATE Compute target velocities: $v_t$
+\STATE
+\STATE $velocity\_ratio = \frac{\text{mean}(v_t)}{\text{mean}(v_b)}$
+\STATE
+\STATE Scale base velocities: $v'_b = v_b \cdot velocity\_ratio$
+\STATE Reconstruct trajectories from scaled velocities
+\STATE
+\STATE Add jerk based on target jerk patterns
+\end{algorithmic}
+\end{algorithm}
+
+Jerk modification:
+\begin{equation}
+j_{modified}(t) = j_{base}(t) + \eta \cdot j_{target}(t)
+\end{equation}
+
+where $\eta$ controls the strength of jerk addition.
+
+\subsection{Combined Impostors}
+
+Applies both physical and movement transformations sequentially:
+\begin{enumerate}
+    \item Apply physical attribute modifications
+    \item Apply movement pattern modifications to transformed data
+    \item Results in most realistic impostor samples
+\end{enumerate}
+
+\subsection{Adaptation Factor Impact}
+
+The adaptation factor $\alpha$ controls transformation strength:
+\begin{itemize}
+    \item $\alpha = 0.7$: 70\% adaptation to target characteristics
+    \item $\alpha = 0.8$: 80\% adaptation (moderate)
+    \item $\alpha = 0.9$: 90\% adaptation (strong)
+\end{itemize}
+
+Higher $\alpha$ creates more sophisticated impostors that are harder to detect.
+
+\section{Evaluation Methodology}
+
+\subsection{Single-Sample Authentication}
+
+For a single gameplay sample $x$:
+
+\begin{algorithm}[H]
+\caption{Single-Sample Authentication}
+\begin{algorithmic}
+\STATE \textbf{Input:} Sample $x$, User model $M_u$, Threshold $\tau$
+\STATE \textbf{Output:} Authentication decision, Confidence score
+\STATE
+\STATE $p = M_u.predict\_proba(x)$
+\STATE $\hat{y} = M_u.predict(x)$
+\STATE
+\IF{$p_{genuine} \geq \tau$}
+    \RETURN Genuine, $p_{genuine}$
+\ELSE
+    \RETURN Impostor, $p_{genuine}$
+\ENDIF
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Multi-Sample Voting Authentication}
+
+For a sequence of samples $X = \{x_1, x_2, \ldots, x_n\}$:
+
+\begin{algorithm}[H]
+\caption{Voting-Based Authentication}
+\begin{algorithmic}
+\STATE \textbf{Input:} Samples $X$, Model $M_u$, Voting threshold $\tau_v$
+\STATE \textbf{Output:} Final authentication decision
+\STATE
+\STATE $votes_{genuine} = 0$
+\STATE $votes_{impostor} = 0$
+\STATE
+\FOR{each sample $x_i \in X$}
+    \STATE $\hat{y}_i, conf_i = \text{authenticate}(x_i, M_u)$
+    \IF{$\hat{y}_i = \text{genuine}$}
+        \STATE $votes_{genuine} = votes_{genuine} + 1$
+    \ELSE
+        \STATE $votes_{impostor} = votes_{impostor} + 1$
+    \ENDIF
+\ENDFOR
+\STATE
+\STATE $p_{genuine} = \frac{votes_{genuine}}{votes_{genuine} + votes_{impostor}}$
+\STATE
+\IF{$p_{genuine} \geq \tau_v$}
+    \RETURN Genuine
+\ELSE
+    \RETURN Impostor
+\ENDIF
+\end{algorithmic}
+\end{algorithm}
+
+Default voting threshold: $\tau_v = 0.5$ (majority vote)
+
+\subsection{Performance Metrics}
+
+\subsubsection{Standard Classification Metrics}
+
+\begin{itemize}
+    \item \textbf{Accuracy}: $\frac{TP + TN}{TP + TN + FP + FN}$
+    \item \textbf{Precision}: $\frac{TP}{TP + FP}$
+    \item \textbf{Recall}: $\frac{TP}{TP + FN}$
+    \item \textbf{F1 Score}: $\frac{2 \cdot \text{Precision} \cdot \text{Recall}}{\text{Precision} + \text{Recall}}$
+\end{itemize}
+
+\subsubsection{Biometric-Specific Metrics}
+
+\begin{itemize}
+    \item \textbf{False Acceptance Rate (FAR)}:
+    \begin{equation}
+    FAR = \frac{FP}{FP + TN} = \frac{\text{Impostors accepted}}{\text{Total impostor attempts}}
+    \end{equation}
+
+    \item \textbf{False Rejection Rate (FRR)}:
+    \begin{equation}
+    FRR = \frac{FN}{FN + TP} = \frac{\text{Genuine users rejected}}{\text{Total genuine attempts}}
+    \end{equation}
+
+    \item \textbf{Equal Error Rate (EER)}:
+    \begin{equation}
+    EER = \text{threshold where } FAR(\tau) = FRR(\tau)
+    \end{equation}
+
+    \item \textbf{Area Under ROC Curve (AUC)}:
+    \begin{equation}
+    AUC = \int_0^1 TPR(FPR^{-1}(x)) \, dx
+    \end{equation}
+\end{itemize}
+
+\subsection{Threshold Analysis}
+
+The system evaluates performance across multiple decision thresholds $\tau \in [0, 1]$:
+
+\begin{itemize}
+    \item For each threshold, compute FAR and FRR
+    \item Identify EER point where $FAR = FRR$
+    \item Plot ROC curve (TPR vs FPR)
+    \item Plot Precision-Recall curve
+\end{itemize}
+
+\subsection{Impostor Evaluation}
+
+Impostor evaluation assesses system vulnerability:
+
+\begin{algorithm}[H]
+\caption{Impostor Evaluation}
+\begin{algorithmic}
+\STATE \textbf{Input:} Impostor samples $I$, Target user models $\{M_u\}$
+\STATE \textbf{Output:} Impostor success rates
+\STATE
+\FOR{each target user $u$}
+    \FOR{each impostor type $t \in \{\text{physical, movement, combined}\}$}
+        \FOR{each adaptation factor $\alpha \in \{0.7, 0.8, 0.9\}$}
+            \STATE Generate impostor samples $I_{u,t,\alpha}$
+            \STATE $success\_rate = \frac{\text{accepted}}{total}$
+            \STATE Store $(u, t, \alpha, success\_rate)$
+        \ENDFOR
+    \ENDFOR
+\ENDFOR
+\STATE
+\STATE Compute aggregated statistics by:
+\STATE \quad - Impostor type
+\STATE \quad - Target user
+\STATE \quad - Adaptation factor
+\end{algorithmic}
+\end{algorithm}
+
+\subsubsection{Voting-Based Impostor Evaluation}
+
+For voting authentication:
+\begin{itemize}
+    \item Group impostor samples by (target user, base user, type, adaptation factor)
+    \item Test with varying numbers of samples: 1 to $n_{max}$
+    \item Record genuine vote percentage
+    \item Final decision based on voting threshold
+\end{itemize}
+
+\subsection{False Positive Analysis}
+
+The system includes comprehensive false positive analysis to identify:
+
+\begin{enumerate}
+    \item \textbf{Vulnerable Users}: Users whose models have high false acceptance rates
+    \item \textbf{Successful Impostors}: Users whose behavior is easily mimicked
+    \item \textbf{Model Weaknesses}: Models with systematically high FAR
+\end{enumerate}
+
+Analysis outputs:
+\begin{itemize}
+    \item False positive rates by model type
+    \item False positive rates by target user
+    \item False positive rates by impostor ID
+    \item Heatmaps of user-impostor confusion
+    \item Distribution plots and box plots
+\end{itemize}
+
+\section{System Workflow}
+
+\subsection{Training Phase}
+
+\begin{algorithm}[H]
+\caption{System Training Workflow}
+\begin{algorithmic}
+\STATE \textbf{Input:} VR gameplay data from all users
+\STATE \textbf{Output:} Trained models for each user
+\STATE
+\FOR{each game type $g \in \{\text{forklift, beat\_saber}\}$}
+    \FOR{each user $u$}
+        \STATE Extract features from user gameplay
+        \STATE Create genuine samples: $S_g = \{(x_i, y_i=1)\}$
+        \STATE Sample impostor data: $S_i = \{(x_j, y_j=0)\}$
+        \STATE Combine: $D = S_g \cup S_i$
+        \STATE
+        \STATE Split data: $D_{train}, D_{test}$
+        \STATE
+        \IF{apply\_smote}
+            \STATE $D_{train} = \text{SMOTE}(D_{train})$
+        \ENDIF
+        \STATE
+        \FOR{each model type $M$}
+            \STATE Train $M_u$ on $D_{train}$
+            \STATE Evaluate on $D_{test}$
+            \STATE Compute metrics: Acc, Prec, Rec, F1, FAR, FRR, AUC
+            \STATE Save model and metrics
+        \ENDFOR
+        \STATE
+        \STATE Select best model by F1 score
+        \STATE Optionally train voting ensembles
+    \ENDFOR
+\ENDFOR
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Authentication Phase}
+
+\begin{algorithm}[H]
+\caption{Real-Time Authentication}
+\begin{algorithmic}
+\STATE \textbf{Input:} Claimed user ID $u$, Gameplay sample(s) $X$
+\STATE \textbf{Output:} Authentication decision
+\STATE
+\STATE Load user model $M_u$
+\STATE
+\IF{single sample mode}
+    \STATE Extract features from $X$
+    \STATE $decision, confidence = M_u.predict(X)$
+    \RETURN $decision$
+\ELSE \COMMENT{voting mode}
+    \STATE $votes = []$
+    \FOR{each sample $x \in X$}
+        \STATE Extract features
+        \STATE $decision, conf = M_u.predict(x)$
+        \STATE $votes.append(decision)$
+    \ENDFOR
+    \STATE
+    \STATE $p_{genuine} = \frac{\sum votes}{|votes|}$
+    \STATE
+    \IF{$p_{genuine} \geq \tau_v$}
+        \RETURN Genuine
+    \ELSE
+        \RETURN Impostor
+    \ENDIF
+\ENDIF
+\end{algorithmic}
+\end{algorithm}
+
+\section{Results Interpretation}
+
+\subsection{Model Performance Comparison}
+
+Results are saved to CSV files containing:
+\begin{itemize}
+    \item Per-user metrics for each model
+    \item Aggregate metrics by game type
+    \item Best model selection for each user
+    \item Dataset statistics (train/test sizes, class distribution)
+\end{itemize}
+
+\subsection{Visualization Outputs}
+
+The system generates:
+\begin{enumerate}
+    \item \textbf{Performance bar charts}: Average metrics across users
+    \item \textbf{Accuracy distributions}: Histograms of per-user accuracy
+    \item \textbf{FAR vs FRR scatter plots}: Trade-off analysis
+    \item \textbf{Per-user accuracy bars}: Individual user performance
+    \item \textbf{Feature importance plots}: Top contributing features
+    \item \textbf{ROC curves}: Threshold sensitivity analysis
+    \item \textbf{Voting effect plots}: Accuracy vs. number of samples
+\end{enumerate}
+
+All plots are saved as:
+\begin{itemize}
+    \item PNG: High-resolution raster images
+    \item TeX: LaTeX-compatible vector graphics (via tikzplotlib)
+\end{itemize}
+
+\subsection{Voting Sample Effect Analysis}
+
+The corrected voting analysis shows:
+\begin{itemize}
+    \item Accuracy generally increases or stabilizes with more samples
+    \item Each point represents cumulative voting from samples 1 to n
+    \item Separate curves for each user
+    \item Comparison between forklift and beat saber games
+\end{itemize}
+
+Expected behavior:
+\begin{equation}
+\text{Accuracy}(n) \geq \text{Accuracy}(n-1) \quad \text{(monotonic or stable)}
+\end{equation}
+
+\section{Configuration Parameters}
+
+\subsection{Key Hyperparameters}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}lll@{}}
+\toprule
+Parameter & Default Value & Description \\ \midrule
+\texttt{test\_size} & 0.2 & Fraction of data for testing \\
+\texttt{n\_intruders} & 60 & Number of impostor samples per user \\
+\texttt{voting\_threshold} & 0.5 & Threshold for voting decision \\
+\texttt{use\_time\_intervals} & True & Use time-based splitting \\
+\texttt{compare\_models} & True & Train all models vs. RF only \\
+\texttt{apply\_smote} & False & Apply SMOTE oversampling \\
+\texttt{include\_traffic} & False & Include network traffic features \\
+\texttt{max\_samples} & 10 & Max samples for voting analysis \\ \bottomrule
+\end{tabular}
+\caption{System Configuration Parameters}
+\end{table}
+
+\subsection{File Structure}
+
+\begin{verbatim}
+models/user_authentification/training_evaluation/
+├── forklift_simulator/
+│   ├── user_<id>/
+│   │   ├── RandomForest_<filename>.joblib
+│   │   ├── ExtraTreesClassifier_<filename>.joblib
+│   │   ├── VotingAll_<filename>.joblib
+│   │   ├── VotingTop3_<filename>.joblib
+│   │   └── VotingTop5_<filename>.joblib
+│   └── ...
+└── beat_saber/
+    └── ...
+
+results/user_authentification/
+├── training_evaluation/
+│   ├── model_metrics_<filename>.csv
+│   ├── best_models_<filename>.csv
+│   ├── dataset_metrics_<filename>.csv
+│   ├── voting_effect_<filename>_<model>.csv
+│   └── <various plots>.png/tex
+└── false_positive_analysis/
+    ├── false_positives_detailed_<filename>.csv
+    ├── false_positives_by_model_<filename>.csv
+    ├── false_positives_by_user_<filename>.csv
+    ├── false_positives_by_impostor_<filename>.csv
+    └── <various plots>.png/tex
+\end{verbatim}
+
+\section{Usage Examples}
+
+\subsection{Basic Training and Evaluation}
+
+\begin{lstlisting}[language=Python, basicstyle=\small\ttfamily]
+# Prepare authentication data
+auth_data = prepare_auth_data(
+    mov_forklift, mov_beat_saber,
+    traffic_forklift, traffic_beat_saber,
+    n_intruders=60,
+    include_traffic=False
+)
+
+# Initialize authenticator
+authenticator = GameAuthenticator(auth_data)
+
+# Train models
+authenticator.train_multiple_models(
+    filename="experiment_1",
+    test_size=0.2,
+    use_time_intervals=True,
+    compare_models=True,
+    apply_smote=False
+)
+
+# Visualize performance
+authenticator.visualize_performance(
+    filename="experiment_1"
+)
+\end{lstlisting}
+
+\subsection{Voting Analysis}
+
+\begin{lstlisting}[language=Python, basicstyle=\small\ttfamily]
+# Analyze voting effect
+results = authenticator.analyze_voting_sample_effect_by_user(
+    max_samples=10,
+    voting_threshold=0.5,
+    model_name="RandomForest",
+    filename="experiment_1"
+)
+\end{lstlisting}
+
+\subsection{False Positive Analysis}
+
+\begin{lstlisting}[language=Python, basicstyle=\small\ttfamily]
+# Analyze false positives across models
+fp_results = authenticator.analyze_false_positives_across_models(
+    filename="experiment_1"
+)
+
+# View summary statistics
+print(fp_results.groupby('Model_Type')
+      ['False_Positive_Rate'].mean())
+\end{lstlisting}
+
+\subsection{Threshold Analysis}
+
+\begin{lstlisting}[language=Python, basicstyle=\small\ttfamily]
+# Analyze threshold effects for specific user
+threshold_df = authenticator.threshold_analysis(
+    user_id=1,
+    game_type='forklift_simulator',
+    model_name="RandomForest",
+    filename="experiment_1"
+)
+\end{lstlisting}
+
+\section{Conclusion}
+
+This VR User Authentication System provides a comprehensive framework for behavioral biometric authentication using VR gameplay data. Key features include:
+
+\begin{itemize}
+    \item Support for 16 different machine learning models plus 3 voting ensembles
+    \item Sophisticated impostor generation for realistic security testing
+    \item Comprehensive evaluation with biometric-specific metrics
+    \item Multi-sample voting for improved accuracy
+    \item Extensive visualization and analysis tools
+    \item Corrected voting analysis for accurate performance assessment
+\end{itemize}
+
+The system is designed to be flexible, extensible, and suitable for research and practical deployment in VR authentication scenarios.
+
+\section{References}
+
+\begin{enumerate}
+    \item Feature extraction based on VR sensor fusion
+    \item SMOTE: Synthetic Minority Over-sampling Technique
+    \item Ensemble learning methods for classification
+    \item Biometric authentication performance metrics (FAR, FRR, EER)
+    \item Voting classifiers for ensemble learning
+\end{enumerate}
+
+\end{document}
